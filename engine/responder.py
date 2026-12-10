@@ -5,6 +5,24 @@ import subprocess
 
 logger = logging.getLogger("homelab-auditor.ips")
 
+# Banned IPs go into two nftables sets, one per address family. The chain has a
+# single rule per set, so blocking and unblocking is just adding or deleting an
+# element. The old version added one "ip saddr X drop" rule per ban and never
+# removed it, so bans never expired on nftables.
+NFT_TABLE = "homelab_ips"
+NFT_RULESET = f"""
+table inet {NFT_TABLE} {{
+    set banned_v4 {{ type ipv4_addr; }}
+    set banned_v6 {{ type ipv6_addr; }}
+    chain input {{
+        type filter hook input priority 0; policy accept;
+        ip saddr @banned_v4 drop
+        ip6 saddr @banned_v6 drop
+    }}
+}}
+"""
+
+
 class FirewallResponder:
     """
     Active Intrusion Prevention (IPS) module supporting Linux nftables (default)
@@ -24,6 +42,7 @@ class FirewallResponder:
                 logger.warning(f"Invalid whitelist CIDR ignored: {cidr}")
 
         self.backend = self._detect_backend()
+        self._nft_ready = False
 
     def _detect_backend(self) -> str:
         if shutil.which("nft"):
@@ -39,6 +58,24 @@ class FirewallResponder:
         except ValueError:
             return True
 
+    def _ensure_nft_table(self) -> None:
+        """Create the table, sets and chain once. If the table is already there
+        (for example after a restart) it is left alone, so rules aren't duplicated."""
+        if self._nft_ready:
+            return
+        exists = subprocess.run(
+            ["nft", "list", "table", "inet", NFT_TABLE],
+            capture_output=True,
+            check=False,
+        )
+        if exists.returncode != 0:
+            subprocess.run(["nft", "-f", "-"], input=NFT_RULESET, text=True, check=True)
+        self._nft_ready = True
+
+    @staticmethod
+    def _nft_set_for(ip_str: str) -> str:
+        return "banned_v6" if ipaddress.ip_address(ip_str).version == 6 else "banned_v4"
+
     def block_ip(self, ip_str: str, reason: str) -> bool:
         if self.is_whitelisted(ip_str):
             logger.info(f"[WHITELIST] Block ignored for protected IP: {ip_str}")
@@ -50,13 +87,9 @@ class FirewallResponder:
 
         try:
             if self.backend == "nftables":
-                subprocess.run(["nft", "add", "table", "inet", "homelab_ips"], check=False)
+                self._ensure_nft_table()
                 subprocess.run(
-                    ["nft", "add", "chain", "inet", "homelab_ips", "input", "{ type filter hook input priority 0; }"],
-                    check=False,
-                )
-                subprocess.run(
-                    ["nft", "add", "rule", "inet", "homelab_ips", "input", "ip", "saddr", ip_str, "drop"],
+                    ["nft", "add", "element", "inet", NFT_TABLE, self._nft_set_for(ip_str), "{", ip_str, "}"],
                     check=True,
                 )
             elif self.backend == "iptables":
@@ -74,7 +107,15 @@ class FirewallResponder:
             return True
 
         try:
-            if self.backend == "iptables":
+            if self.backend == "nftables":
+                self._ensure_nft_table()
+                # check=False: if the element is already gone (manual cleanup,
+                # reboot) there is nothing left to unblock
+                subprocess.run(
+                    ["nft", "delete", "element", "inet", NFT_TABLE, self._nft_set_for(ip_str), "{", ip_str, "}"],
+                    check=False,
+                )
+            elif self.backend == "iptables":
                 subprocess.run(["iptables", "-D", "INPUT", "-s", ip_str, "-j", "DROP"], check=False)
             logger.info(f"[ENFORCE][IPS] IP {ip_str} unblocked after TTL expiration.")
             return True
