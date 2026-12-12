@@ -284,7 +284,7 @@ class TestMiniSIEM(unittest.TestCase):
             self.assertEqual(len(lines), 2)
             self.assertIn("Accepted publickey", lines[1])
 
-    def test_http_xss_and_path_traversal_detection(self):
+    def test_http_path_traversal_detection(self):
         detector = LogDetector()
         lfi_line = '198.51.100.42 - - [23/Nov/2026:14:22:01 +0000] "GET /../../etc/passwd HTTP/1.1" 404 512'
         alert = detector.inspect_line(lfi_line, now=500.0)
